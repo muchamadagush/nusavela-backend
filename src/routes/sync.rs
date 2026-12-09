@@ -17,7 +17,8 @@ const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ];
-const OVERPASS_TIMEOUT_SECS: u64 = 16;
+const PHOTON_ENDPOINT: &str = "https://photon.komoot.io/api/";
+const OVERPASS_TIMEOUT_SECS: u64 = 12;
 const MAX_SYNCED_PLACES: usize = 80;
 const MAX_WIKI_LOOKUPS: usize = 4;
 
@@ -161,9 +162,320 @@ fn is_overpass_error_remark(remark: Option<&str>) -> bool {
     lower.contains("error") || lower.contains("timed out") || lower.contains("too many")
 }
 
+#[derive(Deserialize)]
+struct PhotonResponse {
+    #[serde(default)]
+    features: Vec<PhotonFeature>,
+}
+
+#[derive(Deserialize)]
+struct PhotonFeature {
+    geometry: PhotonGeometry,
+    properties: PhotonProperties,
+}
+
+#[derive(Deserialize)]
+struct PhotonGeometry {
+    #[serde(default)]
+    coordinates: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+struct PhotonProperties {
+    osm_type: Option<String>,
+    osm_id: Option<i64>,
+    osm_key: Option<String>,
+    osm_value: Option<String>,
+    name: Option<String>,
+    street: Option<String>,
+    housenumber: Option<String>,
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
+}
+
+fn photon_feature_to_overpass_element(
+    feature: PhotonFeature,
+    city_lat: f64,
+    city_lng: f64,
+) -> Option<OverpassElement> {
+    let lon = *feature.geometry.coordinates.first()?;
+    let lat = *feature.geometry.coordinates.get(1)?;
+    if !lat.is_finite() || !lon.is_finite() || haversine_km(city_lat, city_lng, lat, lon) > 25.0 {
+        return None;
+    }
+    let osm_type = match feature.properties.osm_type.as_deref()? {
+        "N" => "node",
+        "W" => "way",
+        "R" => "relation",
+        _ => return None,
+    }
+    .to_owned();
+    let id = feature.properties.osm_id?;
+    let name = feature.properties.name?.trim().to_owned();
+    let key = feature.properties.osm_key?;
+    let val = feature.properties.osm_value?;
+
+    let mut tags = HashMap::new();
+    tags.insert("name".to_owned(), name);
+    tags.insert(key, val);
+    if let Some(street) = feature.properties.street.filter(|s| !s.trim().is_empty()) {
+        tags.insert("addr:street".to_owned(), street);
+    }
+    if let Some(num) = feature
+        .properties
+        .housenumber
+        .filter(|s| !s.trim().is_empty())
+    {
+        tags.insert("addr:housenumber".to_owned(), num);
+    }
+
+    Some(OverpassElement {
+        osm_type,
+        id,
+        lat: Some(lat),
+        lon: Some(lon),
+        center: None,
+        tags,
+    })
+}
+
+async fn fetch_photon_fallback_elements(
+    client: &reqwest::Client,
+    city_short_name: &str,
+    city_lat: f64,
+    city_lng: f64,
+) -> Result<(Vec<OverpassElement>, &'static str), AppError> {
+    let tag_queries = [
+        ("tourism", city_short_name),
+        ("amenity:hospital", city_short_name),
+        ("amenity:restaurant", city_short_name),
+        ("amenity:bus_station", city_short_name),
+        ("railway:station", city_short_name),
+    ];
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let lat_str = city_lat.to_string();
+    let lng_str = city_lng.to_string();
+
+    for (osm_tag, q) in tag_queries {
+        let client = client.clone();
+        let q = q.to_owned();
+        let lat_s = lat_str.clone();
+        let lng_s = lng_str.clone();
+        join_set.spawn(async move {
+            client
+                .get(PHOTON_ENDPOINT)
+                .query(&[
+                    ("q", q.as_str()),
+                    ("osm_tag", osm_tag),
+                    ("lat", lat_s.as_str()),
+                    ("lon", lng_s.as_str()),
+                    ("limit", "20"),
+                ])
+                .header("User-Agent", "NusaVela/1.0 (https://nusavela.com)")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+        });
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut elements = Vec::new();
+    let mut any_ok = false;
+
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(resp) = joined else {
+            continue;
+        };
+        let Ok(ok_resp) = resp.and_then(|r| r.error_for_status()) else {
+            continue;
+        };
+        let Ok(parsed) = ok_resp.json::<PhotonResponse>().await else {
+            continue;
+        };
+        any_ok = true;
+        for f in parsed.features {
+            if let Some(el) = photon_feature_to_overpass_element(f, city_lat, city_lng) {
+                if seen.insert((el.osm_type.clone(), el.id)) {
+                    elements.push(el);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok((elements, PHOTON_ENDPOINT))
+    } else {
+        Err(AppError::Unavailable)
+    }
+}
+
+#[derive(Deserialize)]
+struct PhotonResponse {
+    #[serde(default)]
+    features: Vec<PhotonFeature>,
+}
+
+#[derive(Deserialize)]
+struct PhotonFeature {
+    geometry: PhotonGeometry,
+    properties: PhotonProperties,
+}
+
+#[derive(Deserialize)]
+struct PhotonGeometry {
+    #[serde(default)]
+    coordinates: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+struct PhotonProperties {
+    osm_type: Option<String>,
+    osm_id: Option<i64>,
+    osm_key: Option<String>,
+    osm_value: Option<String>,
+    name: Option<String>,
+    street: Option<String>,
+    housenumber: Option<String>,
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
+}
+
+fn photon_feature_to_overpass_element(
+    feature: PhotonFeature,
+    city_lat: f64,
+    city_lng: f64,
+) -> Option<OverpassElement> {
+    let lon = *feature.geometry.coordinates.first()?;
+    let lat = *feature.geometry.coordinates.get(1)?;
+    if !lat.is_finite() || !lon.is_finite() || haversine_km(city_lat, city_lng, lat, lon) > 25.0 {
+        return None;
+    }
+    let osm_type = match feature.properties.osm_type.as_deref()? {
+        "N" => "node",
+        "W" => "way",
+        "R" => "relation",
+        _ => return None,
+    }
+    .to_owned();
+    let id = feature.properties.osm_id?;
+    let name = feature.properties.name?.trim().to_owned();
+    let key = feature.properties.osm_key?;
+    let val = feature.properties.osm_value?;
+
+    let mut tags = HashMap::new();
+    tags.insert("name".to_owned(), name);
+    tags.insert(key, val);
+    if let Some(street) = feature.properties.street.filter(|s| !s.trim().is_empty()) {
+        tags.insert("addr:street".to_owned(), street);
+    }
+    if let Some(num) = feature
+        .properties
+        .housenumber
+        .filter(|s| !s.trim().is_empty())
+    {
+        tags.insert("addr:housenumber".to_owned(), num);
+    }
+
+    Some(OverpassElement {
+        osm_type,
+        id,
+        lat: Some(lat),
+        lon: Some(lon),
+        center: None,
+        tags,
+    })
+}
+
+async fn fetch_photon_fallback_elements(
+    client: &reqwest::Client,
+    city_short_name: &str,
+    city_lat: f64,
+    city_lng: f64,
+) -> Result<(Vec<OverpassElement>, &'static str), AppError> {
+    let tag_queries = [
+        ("tourism", city_short_name),
+        ("amenity:hospital", city_short_name),
+        ("amenity:restaurant", city_short_name),
+        ("amenity:bus_station", city_short_name),
+        ("railway:station", city_short_name),
+    ];
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let lat_str = city_lat.to_string();
+    let lng_str = city_lng.to_string();
+
+    for (osm_tag, q) in tag_queries {
+        let client = client.clone();
+        let q = q.to_owned();
+        let lat_s = lat_str.clone();
+        let lng_s = lng_str.clone();
+        join_set.spawn(async move {
+            client
+                .get(PHOTON_ENDPOINT)
+                .query(&[
+                    ("q", q.as_str()),
+                    ("osm_tag", osm_tag),
+                    ("lat", lat_s.as_str()),
+                    ("lon", lng_s.as_str()),
+                    ("limit", "20"),
+                ])
+                .header("User-Agent", "NusaVela/1.0 (https://nusavela.com)")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+        });
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut elements = Vec::new();
+    let mut any_ok = false;
+
+    while let Some(joined) = join_set.join_next().await {
+        let Ok(resp) = joined else {
+            continue;
+        };
+        let Ok(ok_resp) = resp.and_then(|r| r.error_for_status()) else {
+            continue;
+        };
+        let Ok(parsed) = ok_resp.json::<PhotonResponse>().await else {
+            continue;
+        };
+        any_ok = true;
+        for f in parsed.features {
+            if let Some(el) = photon_feature_to_overpass_element(f, city_lat, city_lng) {
+                if seen.insert((el.osm_type.clone(), el.id)) {
+                    elements.push(el);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok((elements, PHOTON_ENDPOINT))
+    } else {
+        Err(AppError::Unavailable)
+    }
+}
+
 async fn fetch_overpass_elements(
     client: &reqwest::Client,
     query: &str,
+    city_short_name: &str,
+    city_lat: f64,
+    city_lng: f64,
 ) -> Result<(Vec<OverpassElement>, &'static str), AppError> {
     for &endpoint in OVERPASS_ENDPOINTS {
         let response = client
@@ -202,7 +514,8 @@ async fn fetch_overpass_elements(
         return Ok((parsed.elements, endpoint));
     }
 
-    Err(AppError::Unavailable)
+    tracing::warn!("All Overpass endpoints failed; falling back to Photon OSM search");
+    fetch_photon_fallback_elements(client, city_short_name, city_lat, city_lng).await
 }
 
 fn extract_address(tags: &HashMap<String, String>) -> Option<String> {
@@ -244,7 +557,14 @@ pub async fn sync_city_public_api(
             .await?;
 
     let overpass_query = build_overpass_query(city.latitude, city.longitude);
-    let (elements, endpoint_used) = fetch_overpass_elements(&s.client, &overpass_query).await?;
+    let (elements, endpoint_used) = fetch_overpass_elements(
+        &s.client,
+        &overpass_query,
+        &city.short_name,
+        city.latitude,
+        city.longitude,
+    )
+    .await?;
     let upstream_elements = elements.len();
 
     let cat_rows: Vec<(String, i32)> = sqlx::query_as("SELECT slug, id FROM categories")
@@ -401,9 +721,14 @@ pub async fn sync_city_public_api(
             .fetch_one(&s.pool)
             .await?;
 
+    let primary_source = if endpoint_used == PHOTON_ENDPOINT {
+        "Photon OSM Search API (ODbL)"
+    } else {
+        "OpenStreetMap Overpass API (ODbL)"
+    };
     let note = (synced == 0).then(|| {
         format!(
-            "Overpass endpoint ({endpoint_used}) returned {upstream_elements} elements, 0 new/updated places for coordinates ({:.4}, {:.4})",
+            "Upstream endpoint ({endpoint_used}) returned {upstream_elements} elements, 0 new/updated places for coordinates ({:.4}, {:.4})",
             city.latitude, city.longitude
         )
     });
@@ -418,7 +743,7 @@ pub async fn sync_city_public_api(
         "previous_places": existing_count,
         "total_active_places": final_count,
         "note": note,
-        "sources": ["OpenStreetMap Overpass API (ODbL)", "Wikipedia REST API (CC BY-SA)"]
+        "sources": [primary_source, "Wikipedia REST API (CC BY-SA)"]
     })))
 }
 
@@ -426,8 +751,44 @@ pub async fn sync_city_public_api(
 mod tests {
     use super::{
         extract_medical_flags, is_overpass_error_remark, make_slug, parse_wikipedia_target,
+        photon_feature_to_overpass_element, PhotonFeature, PhotonGeometry, PhotonProperties,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn photon_fallback_filters_distant_results() {
+        let near = PhotonFeature {
+            geometry: PhotonGeometry {
+                coordinates: vec![112.2373, -7.5501],
+            },
+            properties: PhotonProperties {
+                osm_type: Some("W".into()),
+                osm_id: Some(304620874),
+                osm_key: Some("amenity".into()),
+                osm_value: Some("hospital".into()),
+                name: Some("RSUD Jombang".into()),
+                street: None,
+                housenumber: None,
+            },
+        };
+        assert!(photon_feature_to_overpass_element(near, -7.552979, 112.248522).is_some());
+
+        let far = PhotonFeature {
+            geometry: PhotonGeometry {
+                coordinates: vec![115.1694, -8.7377],
+            },
+            properties: PhotonProperties {
+                osm_type: Some("N".into()),
+                osm_id: Some(7041294989),
+                osm_key: Some("amenity".into()),
+                osm_value: Some("restaurant".into()),
+                name: Some("Putra Jombang".into()),
+                street: None,
+                housenumber: None,
+            },
+        };
+        assert!(photon_feature_to_overpass_element(far, -7.552979, 112.248522).is_none());
+    }
 
     #[test]
     fn slug_separates_osm_types_with_same_id() {

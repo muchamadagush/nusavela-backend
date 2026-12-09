@@ -85,8 +85,12 @@ pub fn router(s: AppState) -> Router {
             get(routes::monetization::list_orders),
         )
         .route(
-            "/api/v1/sync/city/{slug}",
-            post(routes::sync::sync_city_public_api),
+            "/api/v1/admin/sync/city/{slug}",
+            post(routes::sync::admin_sync_city),
+        )
+        .route(
+            "/api/v1/admin/sync/status",
+            get(routes::sync::admin_sync_status),
         )
         .route(
             "/api/v1/admin/users",
@@ -139,8 +143,8 @@ async fn request_policy(State(s): State<AppState>, req: Request, next: Next) -> 
             return e.into_response();
         }
     }
-    let timeout_duration = if path.starts_with("/api/v1/sync/") {
-        Duration::from_secs(45)
+    let timeout_duration = if path.starts_with("/api/v1/admin/sync/") {
+        Duration::from_secs(60)
     } else {
         Duration::from_secs(20)
     };

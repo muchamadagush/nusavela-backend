@@ -80,6 +80,7 @@ async fn api_database_contract_and_security() {
         admin_audience: "nusavela-api".into(),
         weather_key: None,
         rss_enabled: false,
+        auto_sync_enabled: false,
     };
     let state = AppState::new(pool.clone(), config).unwrap();
     let diagnostic = nusavela_backend::routes::catalog::directory(

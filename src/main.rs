@@ -20,8 +20,8 @@ async fn main() -> anyhow::Result<()> {
         "DATABASE_MAX_CONNECTIONS must be 1–100"
     );
     anyhow::ensure!(
-        !config.rss_enabled || max_connections >= 2,
-        "RSS requires at least 2 database connections"
+        (!config.rss_enabled && !config.auto_sync_enabled) || max_connections >= 2,
+        "Background workers require at least 2 database connections"
     );
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
@@ -42,6 +42,10 @@ async fn main() -> anyhow::Result<()> {
         .config
         .rss_enabled
         .then(|| tokio::spawn(nusavela_backend::workers::rss::run(state.clone())));
+    let auto_sync = state
+        .config
+        .auto_sync_enabled
+        .then(|| tokio::spawn(nusavela_backend::workers::sync::run(state.clone())));
     let maintenance = tokio::spawn(nusavela_backend::workers::maintenance::run(pool.clone()));
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(address=%bind,"NusaVela API listening");
@@ -53,6 +57,9 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown())
     .await?;
     if let Some(worker) = rss {
+        worker.abort();
+    }
+    if let Some(worker) = auto_sync {
         worker.abort();
     }
     maintenance.abort();

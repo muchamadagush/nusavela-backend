@@ -14,6 +14,7 @@ pub struct Config {
     pub admin_audience: String,
     pub weather_key: Option<String>,
     pub rss_enabled: bool,
+    pub auto_sync_enabled: bool,
 }
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
@@ -64,6 +65,9 @@ impl Config {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             rss_enabled: env::var("RSS_ENABLED").unwrap_or_default() == "true",
+            auto_sync_enabled: env::var("AUTO_SYNC_ENABLED")
+                .map(|v| !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
         })
     }
 }

@@ -172,6 +172,7 @@ async fn jwt_rejects_wrong_role_issuer_expiry_signature_and_algorithm() {
         admin_audience: "audience".into(),
         weather_key: None,
         rss_enabled: false,
+        auto_sync_enabled: false,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy(&config.database_url)

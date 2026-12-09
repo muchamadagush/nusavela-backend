@@ -1,5 +1,5 @@
 use crate::{
-    error::ApiResult,
+    error::{ApiResult, AppError},
     ingest::classify,
     models::https_url,
     routes::catalog::find_city,
@@ -11,10 +11,19 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
+
+const OVERPASS_ENDPOINTS: &[&str] = &[
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+];
+const OVERPASS_TIMEOUT_SECS: u64 = 16;
+const MAX_SYNCED_PLACES: usize = 80;
+const MAX_WIKI_LOOKUPS: usize = 4;
 
 #[derive(Deserialize)]
 struct OverpassResponse {
+    remark: Option<String>,
     #[serde(default)]
     elements: Vec<OverpassElement>,
 }
@@ -37,31 +46,46 @@ struct OverpassCenter {
     lon: f64,
 }
 
-fn make_slug(value: &str, osm_id: i64) -> String {
+fn make_slug(value: &str, osm_type: &str, osm_id: i64) -> String {
     let base = deunicode::deunicode(value)
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let trimmed = if base.len() > 220 { &base[..220] } else { &base };
+    let trimmed = if base.len() > 210 { &base[..210] } else { &base };
+    let type_prefix = match osm_type {
+        "node" => "n",
+        "way" => "w",
+        "relation" => "r",
+        _ => "x",
+    };
     if trimmed.is_empty() {
-        format!("poi-{osm_id}")
+        format!("poi-{type_prefix}{osm_id}")
     } else {
-        format!("{trimmed}-{osm_id}")
+        format!("{trimmed}-{type_prefix}{osm_id}")
     }
 }
 
-async fn fetch_wikipedia_thumb_and_extract(
-    client: &reqwest::Client,
-    wiki_tag: Option<&str>,
-    fallback_title: &str,
-) -> (Option<String>, Option<String>) {
-    let title = match wiki_tag {
-        Some(tag) => tag.strip_prefix("id:").or_else(|| tag.strip_prefix("en:")).unwrap_or(tag),
-        None => fallback_title,
+fn parse_wikipedia_target<'a>(
+    wiki_tag: Option<&'a str>,
+    fallback_title: &'a str,
+) -> (&'a str, &'a str) {
+    let Some(raw) = wiki_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("id", fallback_title);
     };
-    let encoded: String = title
+    if let Some((prefix, title)) = raw.split_once(':') {
+        let valid_lang = (2..=3).contains(&prefix.len())
+            && prefix.bytes().all(|b| b.is_ascii_lowercase());
+        if valid_lang && !title.trim().is_empty() {
+            return (prefix, title.trim());
+        }
+    }
+    ("id", raw)
+}
+
+fn encode_wiki_title(title: &str) -> String {
+    title
         .trim()
         .bytes()
         .map(|b| {
@@ -73,12 +97,24 @@ async fn fetch_wikipedia_thumb_and_extract(
                 format!("%{:02X}", b)
             }
         })
-        .collect();
-    let url = format!("https://id.wikipedia.org/api/rest_v1/page/summary/{encoded}");
+        .collect()
+}
+
+async fn fetch_wikipedia_thumb_and_extract(
+    client: &reqwest::Client,
+    wiki_tag: Option<&str>,
+    fallback_title: &str,
+) -> (Option<String>, Option<String>) {
+    let (lang, title) = parse_wikipedia_target(wiki_tag, fallback_title);
+    let encoded = encode_wiki_title(title);
+    let url = format!("https://{lang}.wikipedia.org/api/rest_v1/page/summary/{encoded}");
     let Ok(resp) = client
         .get(&url)
-        .header("User-Agent", "NusaVela/1.0 (https://nusavela.com; contact@nusavela.com)")
-        .timeout(std::time::Duration::from_secs(4))
+        .header(
+            "User-Agent",
+            "NusaVela/1.0 (https://nusavela.com; contact@nusavela.com)",
+        )
+        .timeout(Duration::from_secs(3))
         .send()
         .await
     else {
@@ -90,14 +126,102 @@ async fn fetch_wikipedia_thumb_and_extract(
     let Ok(v) = resp.json::<Value>().await else {
         return (None, None);
     };
-    let thumb = v["thumbnail"]["source"]
-        .as_str()
-        .and_then(https_url);
+    let thumb = v["thumbnail"]["source"].as_str().and_then(https_url);
     let extract = v["extract"]
         .as_str()
         .map(|s| s.chars().take(400).collect::<String>())
         .filter(|s| !s.is_empty());
     (thumb, extract)
+}
+
+fn build_overpass_query(lat: f64, lng: f64) -> String {
+    format!(
+        r#"[out:json][timeout:{OVERPASS_TIMEOUT_SECS}];
+(
+  nwr["tourism"~"^(attraction|museum|viewpoint|theme_park|zoo|gallery)$"]["name"](around:15000,{lat},{lng});
+  nwr["historic"~"^(monument|memorial|castle|archaeological_site|ruins)$"]["name"](around:15000,{lat},{lng});
+  nwr["natural"~"^(beach|waterfall|peak|hot_spring|cave_entrance)$"]["name"](around:15000,{lat},{lng});
+  nwr["amenity"~"^(hospital|clinic|pharmacy|doctors|dentist|restaurant|cafe|fast_food|food_court|bus_station|ferry_terminal|townhall|police|fire_station|post_office)$"]["name"](around:12000,{lat},{lng});
+  nwr["railway"~"^(station|halt)$"]["name"](around:15000,{lat},{lng});
+  nwr["aeroway"="aerodrome"]["name"](around:25000,{lat},{lng});
+);
+out center tags 160;"#
+    )
+}
+
+fn is_overpass_error_remark(remark: Option<&str>) -> bool {
+    let Some(r) = remark else {
+        return false;
+    };
+    let lower = r.to_ascii_lowercase();
+    lower.contains("error") || lower.contains("timed out") || lower.contains("too many")
+}
+
+async fn fetch_overpass_elements(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<(Vec<OverpassElement>, &'static str), AppError> {
+    for &endpoint in OVERPASS_ENDPOINTS {
+        let response = client
+            .post(endpoint)
+            .header("User-Agent", "NusaVela/1.0 (https://nusavela.com)")
+            .form(&[("data", query)])
+            .timeout(Duration::from_secs(OVERPASS_TIMEOUT_SECS))
+            .send()
+            .await;
+
+        let resp = match response.and_then(|r| r.error_for_status()) {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(endpoint, error = %err, "Overpass request failed");
+                continue;
+            }
+        };
+
+        let parsed = match resp.json::<OverpassResponse>().await {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(endpoint, error = %err, "Overpass returned invalid JSON");
+                continue;
+            }
+        };
+
+        if parsed.elements.is_empty() && is_overpass_error_remark(parsed.remark.as_deref()) {
+            tracing::warn!(
+                endpoint,
+                remark = parsed.remark.as_deref().unwrap_or(""),
+                "Overpass reported runtime error"
+            );
+            continue;
+        }
+
+        return Ok((parsed.elements, endpoint));
+    }
+
+    Err(AppError::Unavailable)
+}
+
+fn extract_address(tags: &HashMap<String, String>) -> Option<String> {
+    tags.get("addr:full").cloned().or_else(|| {
+        let street = tags.get("addr:street")?;
+        let num = tags.get("addr:housenumber").map(String::as_str).unwrap_or("");
+        Some(format!("{street} {num}").trim().to_owned())
+    })
+}
+
+fn extract_medical_flags(
+    tags: &HashMap<String, String>,
+    cat_slug: &str,
+    opening_hours: Option<&str>,
+) -> (bool, bool) {
+    let is_hospital =
+        cat_slug == "rumah-sakit" && tags.get("amenity").map(String::as_str) == Some("hospital");
+    let emergency_tag = tags.get("emergency").map(String::as_str);
+    let has_emergency =
+        emergency_tag == Some("yes") || (is_hospital && emergency_tag != Some("no"));
+    let is_24_hours = opening_hours.is_some_and(|h| h.eq_ignore_ascii_case("24/7"))
+        || (is_hospital && has_emergency);
+    (is_24_hours, has_emergency)
 }
 
 pub async fn sync_city_public_api(
@@ -106,7 +230,6 @@ pub async fn sync_city_public_api(
 ) -> ApiResult<Value> {
     let city = find_city(&s.pool, &slug).await?;
 
-    // Check existing count so we can report before/after
     let existing_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM places WHERE city_id = $1 AND is_active",
     )
@@ -114,41 +237,10 @@ pub async fn sync_city_public_api(
     .fetch_one(&s.pool)
     .await?;
 
-    // Query legal OpenStreetMap Overpass API within 15km of city center
-    let overpass_query = format!(
-        r#"[out:json][timeout:18];
-(
-  nwr["tourism"~"attraction|museum|viewpoint|theme_park|zoo|gallery"](around:15000,{lat},{lng});
-  nwr["historic"~"monument|memorial|castle|archaeological_site"](around:15000,{lat},{lng});
-  nwr["natural"~"beach|waterfall|peak|hot_spring"](around:15000,{lat},{lng});
-  nwr["amenity"~"hospital|clinic|restaurant|cafe|bus_station|ferry_terminal|townhall|police|fire_station"](around:12000,{lat},{lng});
-  nwr["railway"="station"](around:15000,{lat},{lng});
-  nwr["aeroway"="aerodrome"](around:25000,{lat},{lng});
-);
-out center tags 120;"#,
-        lat = city.latitude,
-        lng = city.longitude
-    );
+    let overpass_query = build_overpass_query(city.latitude, city.longitude);
+    let (elements, endpoint_used) = fetch_overpass_elements(&s.client, &overpass_query).await?;
+    let upstream_elements = elements.len();
 
-    let overpass_resp = s
-        .client
-        .post("https://overpass-api.de/api/interpreter")
-        .header("User-Agent", "NusaVela/1.0 (https://nusavela.com)")
-        .body(overpass_query)
-        .timeout(std::time::Duration::from_secs(18))
-        .send()
-        .await;
-
-    let elements = match overpass_resp.and_then(|r| r.error_for_status()) {
-        Ok(resp) => resp
-            .json::<OverpassResponse>()
-            .await
-            .map(|r| r.elements)
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-
-    // Load category slug -> id map
     let cat_rows: Vec<(String, i32)> = sqlx::query_as("SELECT slug, id FROM categories")
         .fetch_all(&s.pool)
         .await?;
@@ -180,7 +272,11 @@ out center tags 120;"#,
             (_, _, Some(c)) => (c.lat, c.lon),
             _ => continue,
         };
-        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
             continue;
         }
 
@@ -189,16 +285,8 @@ out center tags 120;"#,
             _ => continue,
         };
 
-        let place_slug = make_slug(name, el.id);
-        let address = el
-            .tags
-            .get("addr:full")
-            .cloned()
-            .or_else(|| {
-                let street = el.tags.get("addr:street")?;
-                let num = el.tags.get("addr:housenumber").map(String::as_str).unwrap_or("");
-                Some(format!("{street} {num}").trim().to_owned())
-            });
+        let place_slug = make_slug(name, &osm_type, el.id);
+        let address = extract_address(&el.tags);
         let phone = el
             .tags
             .get("phone")
@@ -208,11 +296,9 @@ out center tags 120;"#,
             .tags
             .get("opening_hours")
             .map(|s| s.chars().take(255).collect::<String>());
-        let is_24_hours = opening_hours.as_deref() == Some("24/7") || cat_slug == "rumah-sakit";
-        let has_emergency = el.tags.get("emergency").map(String::as_str) == Some("yes")
-            || (cat_slug == "rumah-sakit" && is_24_hours);
+        let (is_24_hours, has_emergency) =
+            extract_medical_flags(&el.tags, cat_slug, opening_hours.as_deref());
 
-        // Enrich top tourism landmarks with Wikipedia photo & summary (bounded to 4 calls per sync for speed)
         let (mut image_url, mut description) = (
             el.tags.get("image").and_then(|u| https_url(u)),
             el.tags
@@ -222,7 +308,7 @@ out center tags 120;"#,
         );
         if cat_slug == "wisata"
             && (image_url.is_none() || description.is_none())
-            && wiki_lookups < 4
+            && wiki_lookups < MAX_WIKI_LOOKUPS
             && (el.tags.contains_key("wikipedia") || el.tags.contains_key("wikidata"))
         {
             wiki_lookups += 1;
@@ -247,13 +333,22 @@ out center tags 120;"#,
                 description, image_url, is_verified, source, city_assignment, is_active, last_verified_at
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,'osm','nearest_centroid',true,now())
             ON CONFLICT (osm_type, osm_id) DO UPDATE SET
+                city_id = EXCLUDED.city_id,
+                category_id = EXCLUDED.category_id,
                 name = EXCLUDED.name,
+                latitude = EXCLUDED.latitude,
+                longitude = EXCLUDED.longitude,
                 address = COALESCE(EXCLUDED.address, places.address),
                 phone = COALESCE(EXCLUDED.phone, places.phone),
                 opening_hours = COALESCE(EXCLUDED.opening_hours, places.opening_hours),
+                is_24_hours = EXCLUDED.is_24_hours,
+                has_emergency = EXCLUDED.has_emergency,
                 description = COALESCE(EXCLUDED.description, places.description),
                 image_url = COALESCE(EXCLUDED.image_url, places.image_url),
-                updated_at = now()"#,
+                is_active = true,
+                last_verified_at = now(),
+                updated_at = now()
+            WHERE places.source = 'osm'"#,
         )
         .bind(&osm_type)
         .bind(el.id)
@@ -273,10 +368,23 @@ out center tags 120;"#,
         .execute(&s.pool)
         .await;
 
-        if res.is_ok() {
-            synced += 1;
+        match res {
+            Ok(done) => {
+                if done.rows_affected() > 0 {
+                    synced += 1;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    osm_type = %osm_type,
+                    osm_id = el.id,
+                    city_id = %city.id,
+                    "Failed to upsert synced place"
+                );
+            }
         }
-        if synced >= 80 {
+        if synced >= MAX_SYNCED_PLACES {
             break;
         }
     }
@@ -286,16 +394,83 @@ out center tags 120;"#,
     )
     .bind(&city.id)
     .fetch_one(&s.pool)
-    .await
-    .unwrap_or(existing_count);
+    .await?;
+
+    let note = (synced == 0).then(|| {
+        format!(
+            "Overpass endpoint ({endpoint_used}) returned {upstream_elements} elements, 0 new/updated places for coordinates ({:.4}, {:.4})",
+            city.latitude, city.longitude
+        )
+    });
 
     Ok(Json(json!({
         "city_id": city.id,
         "city_slug": city.slug,
         "city_name": city.name,
         "synced_from_overpass": synced,
+        "upstream_elements": upstream_elements,
+        "endpoint_used": endpoint_used,
         "previous_places": existing_count,
         "total_active_places": final_count,
+        "note": note,
         "sources": ["OpenStreetMap Overpass API (ODbL)", "Wikipedia REST API (CC BY-SA)"]
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        extract_medical_flags, is_overpass_error_remark, make_slug, parse_wikipedia_target,
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn slug_separates_osm_types_with_same_id() {
+        assert_ne!(
+            make_slug("Alun-alun", "node", 100),
+            make_slug("Alun-alun", "way", 100)
+        );
+    }
+
+    #[test]
+    fn parses_wikipedia_language_prefix() {
+        assert_eq!(
+            parse_wikipedia_target(Some("en:Borobudur"), "Candi Borobudur"),
+            ("en", "Borobudur")
+        );
+        assert_eq!(
+            parse_wikipedia_target(Some("id:Gedung Sate"), "Gedung Sate"),
+            ("id", "Gedung Sate")
+        );
+        assert_eq!(
+            parse_wikipedia_target(None, "Taman Mini"),
+            ("id", "Taman Mini")
+        );
+    }
+
+    #[test]
+    fn detects_overpass_runtime_error_remarks() {
+        assert!(is_overpass_error_remark(Some(
+            "runtime error: Query timed out in \"recurse\""
+        )));
+        assert!(!is_overpass_error_remark(Some("some benign notice")));
+        assert!(!is_overpass_error_remark(None));
+    }
+
+    #[test]
+    fn medical_flags_do_not_mark_pharmacies_as_24h_er() {
+        let mut pharmacy = HashMap::new();
+        pharmacy.insert("amenity".into(), "pharmacy".into());
+        assert_eq!(
+            extract_medical_flags(&pharmacy, "rumah-sakit", None),
+            (false, false)
+        );
+
+        let mut hospital = HashMap::new();
+        hospital.insert("amenity".into(), "hospital".into());
+        assert_eq!(
+            extract_medical_flags(&hospital, "rumah-sakit", None),
+            (true, true)
+        );
+    }
 }

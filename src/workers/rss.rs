@@ -15,7 +15,9 @@ pub fn summary(input: &str) -> String {
         .take(160)
         .collect()
 }
-async fn fetch_feed(s: &AppState, province: &str, feed_url: &str) -> anyhow::Result<()> {
+const NATIONAL_FALLBACK_RSS_URL: &str = "https://www.antaranews.com/rss/nusantara.xml";
+
+async fn fetch_feed(s: &AppState, province: Option<&str>, feed_url: &str) -> anyhow::Result<()> {
     let u = url::Url::parse(feed_url)?;
     if https_url(feed_url).is_none() {
         anyhow::bail!("RSS must be HTTPS");
@@ -114,10 +116,13 @@ pub async fn cycle(s: &AppState) -> anyhow::Result<()> {
         .await?;
         for (province, urls) in rows {
             for url in urls {
-                if let Err(e) = fetch_feed(s, &province, &url).await {
+                if let Err(e) = fetch_feed(s, Some(&province), &url).await {
                     tracing::warn!(error=%e,province=%province,"RSS ingestion failed");
                 }
             }
+        }
+        if let Err(e) = fetch_feed(s, None, NATIONAL_FALLBACK_RSS_URL).await {
+            tracing::warn!(error=%e,"National Nusantara RSS fallback ingestion failed");
         }
         sqlx::query("DELETE FROM news_feeds WHERE published_at<now()-interval '30 days'")
             .execute(&s.pool)

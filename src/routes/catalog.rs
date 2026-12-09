@@ -198,13 +198,20 @@ pub async fn news(
     Path(slug): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let c = find_city(&s.pool, &slug).await?;
-    let items: Vec<serde_json::Value> = sqlx::query_scalar(
+    let mut items: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT to_jsonb(n) FROM news_feeds n WHERE city_id=$1 OR (city_id IS NULL AND province_id=$2) ORDER BY published_at DESC,id LIMIT 30",
     )
     .bind(c.id)
     .bind(c.province_id)
     .fetch_all(&s.pool)
     .await?;
+    if items.is_empty() {
+        items = sqlx::query_scalar(
+            "SELECT to_jsonb(n) FROM news_feeds n WHERE city_id IS NULL AND province_id IS NULL ORDER BY published_at DESC,id LIMIT 15",
+        )
+        .fetch_all(&s.pool)
+        .await?;
+    }
     Ok(Json(serde_json::json!(items)))
 }
 

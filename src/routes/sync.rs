@@ -53,7 +53,11 @@ fn make_slug(value: &str, osm_type: &str, osm_id: i64) -> String {
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let trimmed = if base.len() > 210 { &base[..210] } else { &base };
+    let trimmed = if base.len() > 210 {
+        &base[..210]
+    } else {
+        &base
+    };
     let type_prefix = match osm_type {
         "node" => "n",
         "way" => "w",
@@ -75,8 +79,8 @@ fn parse_wikipedia_target<'a>(
         return ("id", fallback_title);
     };
     if let Some((prefix, title)) = raw.split_once(':') {
-        let valid_lang = (2..=3).contains(&prefix.len())
-            && prefix.bytes().all(|b| b.is_ascii_lowercase());
+        let valid_lang =
+            (2..=3).contains(&prefix.len()) && prefix.bytes().all(|b| b.is_ascii_lowercase());
         if valid_lang && !title.trim().is_empty() {
             return (prefix, title.trim());
         }
@@ -204,7 +208,10 @@ async fn fetch_overpass_elements(
 fn extract_address(tags: &HashMap<String, String>) -> Option<String> {
     tags.get("addr:full").cloned().or_else(|| {
         let street = tags.get("addr:street")?;
-        let num = tags.get("addr:housenumber").map(String::as_str).unwrap_or("");
+        let num = tags
+            .get("addr:housenumber")
+            .map(String::as_str)
+            .unwrap_or("");
         Some(format!("{street} {num}").trim().to_owned())
     })
 }
@@ -230,12 +237,11 @@ pub async fn sync_city_public_api(
 ) -> ApiResult<Value> {
     let city = find_city(&s.pool, &slug).await?;
 
-    let existing_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM places WHERE city_id = $1 AND is_active",
-    )
-    .bind(&city.id)
-    .fetch_one(&s.pool)
-    .await?;
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM places WHERE city_id = $1 AND is_active")
+            .bind(&city.id)
+            .fetch_one(&s.pool)
+            .await?;
 
     let overpass_query = build_overpass_query(city.latitude, city.longitude);
     let (elements, endpoint_used) = fetch_overpass_elements(&s.client, &overpass_query).await?;
@@ -389,12 +395,11 @@ pub async fn sync_city_public_api(
         }
     }
 
-    let final_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM places WHERE city_id = $1 AND is_active",
-    )
-    .bind(&city.id)
-    .fetch_one(&s.pool)
-    .await?;
+    let final_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM places WHERE city_id = $1 AND is_active")
+            .bind(&city.id)
+            .fetch_one(&s.pool)
+            .await?;
 
     let note = (synced == 0).then(|| {
         format!(

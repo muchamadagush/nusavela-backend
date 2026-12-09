@@ -102,12 +102,7 @@ fn url_encode_query(input: &str) -> String {
     out
 }
 
-pub fn programmatic_hotel_url(
-    place_name: &str,
-    city_name: &str,
-    lat: f64,
-    lng: f64,
-) -> String {
+pub fn programmatic_hotel_url(place_name: &str, city_name: &str, lat: f64, lng: f64) -> String {
     let stay22_aid = std::env::var("STAY22_AID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -130,12 +125,7 @@ pub fn programmatic_hotel_url(
     )
 }
 
-pub fn programmatic_ticket_url(
-    place_name: &str,
-    city_name: &str,
-    lat: f64,
-    lng: f64,
-) -> String {
+pub fn programmatic_ticket_url(place_name: &str, city_name: &str, lat: f64, lng: f64) -> String {
     let partner = std::env::var("TRAVELPAYOUTS_MARKER")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -228,7 +218,9 @@ pub async fn create_order(
         return Err(AppError::NotFound);
     };
     if ["rumah-sakit", "layanan-publik"].contains(&cat_slug.as_str()) {
-        return Err(bad("Paid sponsorship is disabled on medical and public service listings"));
+        return Err(bad(
+            "Paid sponsorship is disabled on medical and public service listings",
+        ));
     }
 
     let order_id = Uuid::new_v4();
@@ -240,7 +232,11 @@ pub async fn create_order(
         .unwrap_or_else(|| "https://checkout.xendit.co/web".into());
     let checkout_url = format!("{}/{payment_ref}", gateway_base.trim_end_matches('/'));
 
-    let status = if v.instant_activate { "paid" } else { "pending" };
+    let status = if v.instant_activate {
+        "paid"
+    } else {
+        "pending"
+    };
     let paid_at = if v.instant_activate {
         Some(Utc::now())
     } else {

@@ -72,15 +72,30 @@ async fn import(pool: &sqlx::PgPool, a: Args) -> anyhow::Result<()> {
                     return;
                 }
                 let row = match element {
-                    Element::Node(n) => {
-                        row("node", n.id(), Some((n.lat(), n.lon())), None, None, n.tags())
-                    }
-                    Element::DenseNode(n) => {
-                        row("node", n.id(), Some((n.lat(), n.lon())), None, None, n.tags())
-                    }
-                    Element::Way(w) => {
-                        row("way", w.id(), None, Some(w.refs().collect()), None, w.tags())
-                    }
+                    Element::Node(n) => row(
+                        "node",
+                        n.id(),
+                        Some((n.lat(), n.lon())),
+                        None,
+                        None,
+                        n.tags(),
+                    ),
+                    Element::DenseNode(n) => row(
+                        "node",
+                        n.id(),
+                        Some((n.lat(), n.lon())),
+                        None,
+                        None,
+                        n.tags(),
+                    ),
+                    Element::Way(w) => row(
+                        "way",
+                        w.id(),
+                        None,
+                        Some(w.refs().collect()),
+                        None,
+                        w.tags(),
+                    ),
                     Element::Relation(r) => {
                         let mut n_refs = Vec::new();
                         let mut w_refs = Vec::new();

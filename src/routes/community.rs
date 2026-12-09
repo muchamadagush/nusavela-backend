@@ -124,12 +124,22 @@ pub async fn click(State(s): State<AppState>, Json(v): Json<Click>) -> ApiResult
                 "Affiliate tracking is disabled on public safety directories",
             ))
         }
-        "affiliate_hotel" => hotel
-            .and_then(|x| https_url(&x))
-            .or_else(|| Some(programmatic_hotel_url(&place_name, &city_name, latitude, longitude))),
-        "affiliate_ticket" => ticket
-            .and_then(|x| https_url(&x))
-            .or_else(|| Some(programmatic_ticket_url(&place_name, &city_name, latitude, longitude))),
+        "affiliate_hotel" => hotel.and_then(|x| https_url(&x)).or_else(|| {
+            Some(programmatic_hotel_url(
+                &place_name,
+                &city_name,
+                latitude,
+                longitude,
+            ))
+        }),
+        "affiliate_ticket" => ticket.and_then(|x| https_url(&x)).or_else(|| {
+            Some(programmatic_ticket_url(
+                &place_name,
+                &city_name,
+                latitude,
+                longitude,
+            ))
+        }),
         "whatsapp_lead" => whatsapp
             .and_then(|n| sanitize_phone_digits(&n))
             .filter(|n| n.len() >= 5)

@@ -17,7 +17,10 @@ pub struct Config {
 }
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let secret = match env::var("ADMIN_JWT_SECRET").ok().filter(|s| !s.trim().is_empty()) {
+        let secret = match env::var("ADMIN_JWT_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
             Some(s) => {
                 if s.len() < 32 {
                     bail!("ADMIN_JWT_SECRET must contain at least 32 bytes");

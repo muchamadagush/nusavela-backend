@@ -96,7 +96,11 @@ fn make_deterministic_slug(preset_tag: &str, name: &str, lat: f64, lng: f64) -> 
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let trimmed = if base.len() > 210 { &base[..210] } else { &base };
+    let trimmed = if base.len() > 210 {
+        &base[..210]
+    } else {
+        &base
+    };
     let coord_key = format!("{lat:.5},{lng:.5}");
     let digest = fnv1a_hex(&[preset_tag, name, &coord_key]);
     let short_hash = &digest[..8];
@@ -234,8 +238,16 @@ fn normalize_record(
     };
     validate_coordinates(lat, lng).ok()?;
 
-    let raw_cat = first_str(obj, &["category_slug", "category", "kategori", "type", "jenis"])
-        .or_else(|| obj.get("categories")?.get("primary")?.as_str().map(str::trim));
+    let raw_cat = first_str(
+        obj,
+        &["category_slug", "category", "kategori", "type", "jenis"],
+    )
+    .or_else(|| {
+        obj.get("categories")?
+            .get("primary")?
+            .as_str()
+            .map(str::trim)
+    });
     let category_slug = raw_cat
         .and_then(normalize_category)
         .or_else(|| preset.default_category())?
@@ -268,7 +280,10 @@ fn normalize_record(
         .get("is_24_hours")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| {
-            is_kemenkes || opening_hours.as_deref().is_some_and(|h| h.eq_ignore_ascii_case("24/7"))
+            is_kemenkes
+                || opening_hours
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("24/7"))
         });
     let has_emergency = obj
         .get("has_emergency")
@@ -299,7 +314,10 @@ fn normalize_record(
     })
 }
 
-fn parse_places_json(raw: &[u8], preset: SourcePreset) -> anyhow::Result<(Vec<NormalizedPlace>, usize)> {
+fn parse_places_json(
+    raw: &[u8],
+    preset: SourcePreset,
+) -> anyhow::Result<(Vec<NormalizedPlace>, usize)> {
     let root: Value = serde_json::from_slice(raw)?;
     let mut parsed = Vec::new();
     let mut skipped = 0_usize;
@@ -338,7 +356,9 @@ fn parse_places_json(raw: &[u8], preset: SourcePreset) -> anyhow::Result<(Vec<No
     } else if let Some(arr) = root.get("places").and_then(Value::as_array) {
         arr
     } else {
-        anyhow::bail!("Expected GeoJSON FeatureCollection, JSON array, or object with data/places array");
+        anyhow::bail!(
+            "Expected GeoJSON FeatureCollection, JSON array, or object with data/places array"
+        );
     };
 
     for item in items {
@@ -459,7 +479,10 @@ async fn main() -> anyhow::Result<()> {
     let active_cities: i64 = sqlx::query_scalar("SELECT count(*) FROM cities WHERE is_active")
         .fetch_one(&pool)
         .await?;
-    anyhow::ensure!(active_cities > 0, "Import cities before running seed_places");
+    anyhow::ensure!(
+        active_cities > 0,
+        "Import cities before running seed_places"
+    );
 
     let mut upserted = 0_u64;
     for chunk in places.chunks(a.batch_size) {
@@ -506,7 +529,8 @@ mod tests {
             }
           ]
         }"#;
-        let (places, skipped) = parse_places_json(overture_geojson, SourcePreset::Overture).unwrap();
+        let (places, skipped) =
+            parse_places_json(overture_geojson, SourcePreset::Overture).unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(places.len(), 1);
         assert_eq!(places[0].category_slug, "kuliner");
@@ -522,7 +546,8 @@ mod tests {
             "telepon": "031-5501078"
           }
         ]"#;
-        let (hospitals, h_skipped) = parse_places_json(kemenkes_json, SourcePreset::Kemenkes).unwrap();
+        let (hospitals, h_skipped) =
+            parse_places_json(kemenkes_json, SourcePreset::Kemenkes).unwrap();
         assert_eq!(h_skipped, 0);
         assert_eq!(hospitals.len(), 1);
         assert_eq!(hospitals[0].category_slug, "rumah-sakit");

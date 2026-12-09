@@ -5,11 +5,7 @@ use crate::{
     routes::admin::authorize,
     state::AppState,
 };
-use axum::{
-    extract::State,
-    http::HeaderMap,
-    Json,
-};
+use axum::{extract::State, http::HeaderMap, Json};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -214,7 +210,10 @@ pub async fn me(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Valu
     }
 }
 
-pub async fn list_users(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Vec<UserPublic>> {
+pub async fn list_users(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<UserPublic>> {
     authorize(&s, &headers)?;
     let users = sqlx::query_as::<_, UserPublic>(
         "SELECT id, email, username, full_name, role, is_active, last_login_at, created_at FROM users ORDER BY created_at ASC",
